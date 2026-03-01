@@ -9,7 +9,13 @@ from django.urls import reverse
 from django.utils.datastructures import MultiValueDict
 from django.utils import timezone
 
-from .forms import EmergencyIncidentReportForm, IncidentReportForm, UserRegistrationForm
+from .forms import (
+    EmergencyIncidentReportForm,
+    IncidentReportForm,
+    ResponderProfileForm,
+    UserRegistrationForm,
+    UserUpdateForm,
+)
 from .models import (
     Incident,
     IncidentAssignment,
@@ -388,6 +394,66 @@ class AssignmentRedispatchTests(TestCase):
         second_assignment.refresh_from_db()
         self.assertEqual(second_assignment.status, IncidentAssignment.AssignmentStatus.ACCEPTED)
 
+    def test_declined_assignment_cannot_be_accepted_again_by_same_responder(self):
+        incident = Incident.objects.create(
+            reporter=self.reporter,
+            title="Decline lock incident",
+            report_mode=Incident.ReportMode.EMERGENCY,
+            incident_type=Incident.IncidentType.FIRE,
+            severity=Incident.Severity.HIGH,
+            description="Responder should not re-accept after decline.",
+            address="Central point",
+            people_affected=2,
+            affected_radius_km=2.0,
+            latitude=12.971800,
+            longitude=77.594900,
+            status=Incident.Status.DISPATCHED,
+        )
+        IncidentAssignment.objects.create(
+            incident=incident,
+            responder=self.responder_one,
+            status=IncidentAssignment.AssignmentStatus.NOTIFIED,
+            distance_km=0.3,
+        )
+
+        self.client.force_login(self.responder_one)
+        self.client.post(reverse("disaster_management:assignment_decline", args=[incident.id]))
+        accept_response = self.client.post(reverse("disaster_management:assignment_accept", args=[incident.id]))
+        self.assertEqual(accept_response.status_code, 302)
+
+        assignment = IncidentAssignment.objects.get(incident=incident, responder=self.responder_one)
+        self.assertEqual(assignment.status, IncidentAssignment.AssignmentStatus.DECLINED)
+
+    def test_declined_assignment_cannot_be_declined_again_by_same_responder(self):
+        incident = Incident.objects.create(
+            reporter=self.reporter,
+            title="Decline lock repeat incident",
+            report_mode=Incident.ReportMode.EMERGENCY,
+            incident_type=Incident.IncidentType.FIRE,
+            severity=Incident.Severity.HIGH,
+            description="Responder should not re-decline after decline.",
+            address="Central point",
+            people_affected=2,
+            affected_radius_km=2.0,
+            latitude=12.971800,
+            longitude=77.594900,
+            status=Incident.Status.DISPATCHED,
+        )
+        IncidentAssignment.objects.create(
+            incident=incident,
+            responder=self.responder_one,
+            status=IncidentAssignment.AssignmentStatus.NOTIFIED,
+            distance_km=0.3,
+        )
+
+        self.client.force_login(self.responder_one)
+        self.client.post(reverse("disaster_management:assignment_decline", args=[incident.id]))
+        second_decline_response = self.client.post(reverse("disaster_management:assignment_decline", args=[incident.id]))
+        self.assertEqual(second_decline_response.status_code, 302)
+
+        assignment = IncidentAssignment.objects.get(incident=incident, responder=self.responder_one)
+        self.assertEqual(assignment.status, IncidentAssignment.AssignmentStatus.DECLINED)
+
 
 class ResponderCommitmentRulesTests(TestCase):
     def setUp(self):
@@ -616,6 +682,39 @@ class FakeReportCommitmentAndClosureTests(TestCase):
             ).exists()
         )
 
+    def test_fake_report_submission_requires_on_scene_status(self):
+        self.incident.status = Incident.Status.STABILIZED
+        self.incident.save(update_fields=["status", "updated_at"])
+
+        self.client.force_login(self.responder)
+        submit_response = self.client.post(
+            reverse("disaster_management:incident_fake_report_submit", args=[self.incident.id]),
+            data={
+                "reason": "Looks fake after stabilization.",
+                "attachments": [
+                    SimpleUploadedFile("fake-proof.jpg", b"proof-bytes", content_type="image/jpeg"),
+                ],
+            },
+        )
+        self.assertEqual(submit_response.status_code, 302)
+        self.assertFalse(
+            IncidentFakeReport.objects.filter(
+                incident=self.incident,
+                responder=self.responder,
+            ).exists()
+        )
+
+    def test_on_scene_incident_detail_shows_fake_review_below_status_update(self):
+        self.client.force_login(self.responder)
+        response = self.client.get(reverse("disaster_management:incident_detail", args=[self.incident.id]))
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode("utf-8")
+        status_section_index = content.find("Responder Field Status Update")
+        fake_review_index = content.find("Fake Incident Review")
+        self.assertNotEqual(status_section_index, -1)
+        self.assertNotEqual(fake_review_index, -1)
+        self.assertLess(status_section_index, fake_review_index)
+
 
 class OnSceneLocationValidationTests(TestCase):
     def setUp(self):
@@ -800,16 +899,24 @@ class IncidentClosureWorkflowTests(TestCase):
         )
         return review
 
-    def test_admin_cannot_close_incident_until_closure_requirements_are_met(self):
+    def test_admin_can_force_close_when_closure_requirements_are_not_met(self):
         incident = self._create_incident(status=Incident.Status.ON_SCENE)
-        self._attach_final_review_with_proof(incident, recommend_close=True)
+        review = self._attach_final_review_with_proof(incident, recommend_close=True)
 
         self.client.force_login(self.admin)
         response = self.client.post(reverse("disaster_management:incident_close", args=[incident.id]))
         self.assertEqual(response.status_code, 302)
 
         incident.refresh_from_db()
-        self.assertEqual(incident.status, Incident.Status.ON_SCENE)
+        review.refresh_from_db()
+        self.responder_profile.refresh_from_db()
+        self.assertEqual(incident.status, Incident.Status.CLOSED)
+        self.assertFalse(review.points_awarded)
+        self.assertEqual(self.responder_profile.completed_incidents, 0)
+        self.assertEqual(
+            IncidentAssignment.objects.get(incident=incident, responder=self.responder).status,
+            IncidentAssignment.AssignmentStatus.CANCELLED,
+        )
 
     def test_admin_can_close_when_stabilized_final_review_is_closure_ready(self):
         incident = self._create_incident(status=Incident.Status.STABILIZED)
@@ -825,6 +932,25 @@ class IncidentClosureWorkflowTests(TestCase):
         self.assertEqual(incident.status, Incident.Status.CLOSED)
         self.assertTrue(review.points_awarded)
         self.assertEqual(self.responder_profile.completed_incidents, 1)
+
+    def test_admin_force_close_finalizes_open_status_enquiry(self):
+        incident = self._create_incident(status=Incident.Status.ON_SCENE)
+        IncidentStatusEnquiry.objects.create(
+            incident=incident,
+            requested_by=self.admin,
+            target_responder=self.responder,
+            request_note="Need update",
+            status=IncidentStatusEnquiry.WorkflowStatus.REQUESTED,
+        )
+
+        self.client.force_login(self.admin)
+        response = self.client.post(reverse("disaster_management:incident_close", args=[incident.id]))
+        self.assertEqual(response.status_code, 302)
+
+        incident.refresh_from_db()
+        enquiry = IncidentStatusEnquiry.objects.get(incident=incident)
+        self.assertEqual(incident.status, Incident.Status.CLOSED)
+        self.assertEqual(enquiry.status, IncidentStatusEnquiry.WorkflowStatus.FINALIZED)
 
     def test_responder_final_review_requires_stabilized_or_escalated_status(self):
         incident = self._create_incident(status=Incident.Status.ON_SCENE)
@@ -843,7 +969,7 @@ class IncidentClosureWorkflowTests(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertFalse(IncidentFinalReview.objects.filter(incident=incident).exists())
 
-    def test_responder_cannot_recommend_close_when_status_is_escalated(self):
+    def test_responder_can_submit_final_review_when_status_is_escalated(self):
         incident = self._create_incident(status=Incident.Status.ESCALATED)
         self.client.force_login(self.responder)
         response = self.client.post(
@@ -858,7 +984,9 @@ class IncidentClosureWorkflowTests(TestCase):
             },
         )
         self.assertEqual(response.status_code, 302)
-        self.assertFalse(IncidentFinalReview.objects.filter(incident=incident).exists())
+        review = IncidentFinalReview.objects.filter(incident=incident).first()
+        self.assertIsNotNone(review)
+        self.assertFalse(review.recommend_close)
 
 
 class IncidentHistoryViewTests(TestCase):
@@ -1077,6 +1205,147 @@ class EscalationDispatchTests(TestCase):
                 subject=f"Escalated incident #{incident.id}",
             ).exists()
         )
+
+    def test_escalation_does_not_reopen_previously_declined_assignment(self):
+        incident = Incident.objects.create(
+            reporter=self.reporter,
+            title="Escalation declined lock incident",
+            report_mode=Incident.ReportMode.EMERGENCY,
+            incident_type=Incident.IncidentType.FIRE,
+            severity=Incident.Severity.HIGH,
+            description="Declined responder should stay declined.",
+            address="Escalation zone",
+            people_affected=3,
+            affected_radius_km=2.0,
+            latitude=12.971600,
+            longitude=77.594600,
+            status=Incident.Status.ON_SCENE,
+            first_response_at=timezone.now(),
+        )
+        IncidentAssignment.objects.create(
+            incident=incident,
+            responder=self.primary_responder,
+            status=IncidentAssignment.AssignmentStatus.ACCEPTED,
+            accepted_at=timezone.now(),
+            distance_km=0.1,
+        )
+        support_assignment = IncidentAssignment.objects.create(
+            incident=incident,
+            responder=self.support_responder,
+            status=IncidentAssignment.AssignmentStatus.DECLINED,
+            distance_km=2.0,
+        )
+
+        self.client.force_login(self.primary_responder)
+        response = self.client.post(
+            reverse("disaster_management:incident_status_update", args=[incident.id]),
+            data={"status": Incident.Status.ESCALATED, "note": "Situation escalated with heavy spread."},
+        )
+        self.assertEqual(response.status_code, 302)
+
+        support_assignment.refresh_from_db()
+        self.assertEqual(support_assignment.status, IncidentAssignment.AssignmentStatus.DECLINED)
+        self.assertFalse(
+            NotificationLog.objects.filter(
+                incident=incident,
+                user=self.support_responder,
+                subject=f"Escalated incident #{incident.id}",
+            ).exists()
+        )
+
+    def test_responder_can_move_status_from_escalated_to_stabilized(self):
+        incident = Incident.objects.create(
+            reporter=self.reporter,
+            title="Escalation rollback incident",
+            report_mode=Incident.ReportMode.EMERGENCY,
+            incident_type=Incident.IncidentType.FIRE,
+            severity=Incident.Severity.HIGH,
+            description="Control improved after escalation.",
+            address="Escalation zone",
+            people_affected=2,
+            affected_radius_km=1.5,
+            latitude=12.971600,
+            longitude=77.594600,
+            status=Incident.Status.ESCALATED,
+            first_response_at=timezone.now(),
+        )
+        IncidentAssignment.objects.create(
+            incident=incident,
+            responder=self.primary_responder,
+            status=IncidentAssignment.AssignmentStatus.ACCEPTED,
+            accepted_at=timezone.now(),
+            distance_km=0.1,
+        )
+
+        self.client.force_login(self.primary_responder)
+        response = self.client.post(
+            reverse("disaster_management:incident_status_update", args=[incident.id]),
+            data={"status": Incident.Status.STABILIZED, "note": "Situation stabilized with support on site."},
+        )
+        self.assertEqual(response.status_code, 302)
+        incident.refresh_from_db()
+        self.assertEqual(incident.status, Incident.Status.STABILIZED)
+
+    def test_incident_detail_shows_only_available_status_action_buttons(self):
+        incident = Incident.objects.create(
+            reporter=self.reporter,
+            title="Escalation button visibility incident",
+            report_mode=Incident.ReportMode.EMERGENCY,
+            incident_type=Incident.IncidentType.FIRE,
+            severity=Incident.Severity.HIGH,
+            description="Only stabilized action should be visible.",
+            address="Escalation zone",
+            people_affected=2,
+            affected_radius_km=1.5,
+            latitude=12.971600,
+            longitude=77.594600,
+            status=Incident.Status.ESCALATED,
+            first_response_at=timezone.now(),
+        )
+        IncidentAssignment.objects.create(
+            incident=incident,
+            responder=self.primary_responder,
+            status=IncidentAssignment.AssignmentStatus.ACCEPTED,
+            accepted_at=timezone.now(),
+            distance_km=0.1,
+        )
+
+        self.client.force_login(self.primary_responder)
+        response = self.client.get(reverse("disaster_management:incident_detail", args=[incident.id]))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'value="stabilized"')
+        self.assertNotContains(response, 'value="on_scene"')
+        self.assertNotContains(response, 'value="escalated"')
+
+    def test_stabilized_incident_detail_hides_responder_status_update_section(self):
+        incident = Incident.objects.create(
+            reporter=self.reporter,
+            title="Final review ordering incident",
+            report_mode=Incident.ReportMode.EMERGENCY,
+            incident_type=Incident.IncidentType.FIRE,
+            severity=Incident.Severity.HIGH,
+            description="Final review should appear earlier once stabilized.",
+            address="Escalation zone",
+            people_affected=2,
+            affected_radius_km=1.5,
+            latitude=12.971600,
+            longitude=77.594600,
+            status=Incident.Status.STABILIZED,
+            first_response_at=timezone.now(),
+        )
+        IncidentAssignment.objects.create(
+            incident=incident,
+            responder=self.primary_responder,
+            status=IncidentAssignment.AssignmentStatus.ACCEPTED,
+            accepted_at=timezone.now(),
+            distance_km=0.1,
+        )
+
+        self.client.force_login(self.primary_responder)
+        response = self.client.get(reverse("disaster_management:incident_detail", args=[incident.id]))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Final Field Review")
+        self.assertNotContains(response, "Responder Field Status Update")
 
 
 class EmergencyFallbackDispatchTests(TestCase):
@@ -1345,6 +1614,59 @@ class UploadValidationTests(TestCase):
         form = UserRegistrationForm(data=payload, files={"profile_photo": bad_photo})
         self.assertFalse(form.is_valid())
         self.assertIn("profile_photo", form.errors)
+
+    def test_registration_form_rejects_oversized_profile_photo(self):
+        payload = {
+            "first_name": "Jane",
+            "last_name": "Doe",
+            "username": "jane_large_photo",
+            "email": "jane_large_photo@example.com",
+            "password1": "Pass12345!xyz",
+            "password2": "Pass12345!xyz",
+            "role": UserProfile.Role.REPORTER,
+        }
+        large_photo = SimpleUploadedFile(
+            "avatar.jpg",
+            b"a" * ((3 * 1024 * 1024) + 1),
+            content_type="image/jpeg",
+        )
+        form = UserRegistrationForm(data=payload, files={"profile_photo": large_photo})
+        self.assertFalse(form.is_valid())
+        self.assertIn("profile_photo", form.errors)
+
+    def test_user_update_form_rejects_numbers_in_first_name(self):
+        user = get_user_model().objects.create_user(
+            username="name_update_user",
+            email="name_update_user@example.com",
+            password="pass12345",
+        )
+        form = UserUpdateForm(
+            data={
+                "first_name": "Jane1",
+                "last_name": "Doe",
+                "email": "name_update_user@example.com",
+            },
+            instance=user,
+            user_instance=user,
+        )
+        self.assertFalse(form.is_valid())
+        self.assertIn("first_name", form.errors)
+        self.assertIn("cannot contain numbers", form.errors["first_name"][0])
+
+    def test_responder_profile_form_rejects_numbers_in_full_name(self):
+        form = ResponderProfileForm(
+            data={
+                "full_name": "Responder 1",
+                "phone_number": "9999999999",
+                "skills": "Field response",
+                "is_available": "on",
+                "latitude": "12.971600",
+                "longitude": "77.594600",
+            }
+        )
+        self.assertFalse(form.is_valid())
+        self.assertIn("full_name", form.errors)
+        self.assertIn("cannot contain numbers", form.errors["full_name"][0])
 
     def test_emergency_form_defaults_optional_people_and_radius(self):
         payload = {
@@ -1653,6 +1975,22 @@ class ResponderUpgradeFlowTests(TestCase):
             1,
         )
 
+    def test_upgrade_request_rejects_numbers_in_full_name(self):
+        self.client.force_login(self.reporter)
+        response = self.client.post(
+            reverse("disaster_management:profile_edit"),
+            data={
+                "form_type": "upgrade_request",
+                "full_name": "Upgrade Reporter 2",
+                "phone_number": "9999999999",
+                "skills": "First aid",
+                "reason": "Available for field response.",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Full name cannot contain numbers.")
+        self.assertFalse(ResponderUpgradeRequest.objects.filter(user=self.reporter).exists())
+
 
 class ProfilePasswordChangeTests(TestCase):
     def setUp(self):
@@ -1855,6 +2193,107 @@ class RegistrationApprovalFlowTests(TestCase):
         self.assertEqual(user.profile.verification_status, UserProfile.VerificationStatus.APPROVED)
         self.assertIsNotNone(user.profile.verified_at)
 
+    def test_register_rejects_whitespace_first_name(self):
+        response = self.client.post(
+            reverse("disaster_management:register"),
+            data={
+                **self._registration_payload(
+                    username="first_name_space",
+                    email="first_name_space@example.com",
+                    role=UserProfile.Role.REPORTER,
+                ),
+                "first_name": "   ",
+            },
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertContains(response, "This field is required.", status_code=400)
+        self.assertFalse(get_user_model().objects.filter(username="first_name_space").exists())
+
+    def test_register_rejects_numbers_in_first_name(self):
+        response = self.client.post(
+            reverse("disaster_management:register"),
+            data={
+                **self._registration_payload(
+                    username="numeric_first_name",
+                    email="numeric_first_name@example.com",
+                    role=UserProfile.Role.REPORTER,
+                ),
+                "first_name": "Test1",
+            },
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertContains(response, "First name cannot contain numbers.", status_code=400)
+        self.assertFalse(get_user_model().objects.filter(username="numeric_first_name").exists())
+
+    def test_register_rejects_numbers_in_last_name(self):
+        response = self.client.post(
+            reverse("disaster_management:register"),
+            data={
+                **self._registration_payload(
+                    username="numeric_last_name",
+                    email="numeric_last_name@example.com",
+                    role=UserProfile.Role.REPORTER,
+                ),
+                "last_name": "User2",
+            },
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertContains(response, "Last name cannot contain numbers.", status_code=400)
+        self.assertFalse(get_user_model().objects.filter(username="numeric_last_name").exists())
+
+    def test_register_rejects_duplicate_email_case_insensitive(self):
+        user_model = get_user_model()
+        user_model.objects.create_user(
+            username="existing_email_user",
+            email="duplicate_mail@example.com",
+            password="pass12345",
+            is_active=True,
+        )
+
+        response = self.client.post(
+            reverse("disaster_management:register"),
+            data=self._registration_payload(
+                username="duplicate_email_attempt",
+                email="DUPLICATE_MAIL@example.com",
+                role=UserProfile.Role.REPORTER,
+            ),
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertContains(response, "This email is already registered.", status_code=400)
+        self.assertFalse(user_model.objects.filter(username="duplicate_email_attempt").exists())
+
+    def test_register_rejects_password_mismatch(self):
+        response = self.client.post(
+            reverse("disaster_management:register"),
+            data={
+                **self._registration_payload(
+                    username="mismatch_pass_user",
+                    email="mismatch_pass_user@example.com",
+                    role=UserProfile.Role.REPORTER,
+                ),
+                "password2": "DifferentPass12345!a",
+            },
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(get_user_model().objects.filter(username="mismatch_pass_user").exists())
+
+    def test_register_reporter_route_ignores_tampered_role_payload(self):
+        response = self.client.post(
+            reverse("disaster_management:register_reporter"),
+            data=self._registration_payload(
+                username="forced_reporter_user",
+                email="forced_reporter_user@example.com",
+                role=UserProfile.Role.RESPONDER,
+            ),
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.url, reverse("disaster_management:login"))
+
+        user = get_user_model().objects.get(username="forced_reporter_user")
+        self.assertTrue(user.is_active)
+        self.assertEqual(user.profile.role, UserProfile.Role.REPORTER)
+        self.assertEqual(user.profile.verification_status, UserProfile.VerificationStatus.APPROVED)
+
     def test_responder_signup_stays_pending_for_admin_approval(self):
         response = self.client.post(
             reverse("disaster_management:register"),
@@ -1872,6 +2311,23 @@ class RegistrationApprovalFlowTests(TestCase):
         self.assertEqual(user.profile.role, UserProfile.Role.RESPONDER)
         self.assertEqual(user.profile.verification_status, UserProfile.VerificationStatus.PENDING)
         self.assertIsNone(user.profile.verified_at)
+
+    def test_register_responder_route_ignores_tampered_role_payload(self):
+        response = self.client.post(
+            reverse("disaster_management:register_responder"),
+            data=self._registration_payload(
+                username="forced_responder_user",
+                email="forced_responder_user@example.com",
+                role=UserProfile.Role.REPORTER,
+            ),
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.url, reverse("disaster_management:pending_approval"))
+
+        user = get_user_model().objects.get(username="forced_responder_user")
+        self.assertFalse(user.is_active)
+        self.assertEqual(user.profile.role, UserProfile.Role.RESPONDER)
+        self.assertEqual(user.profile.verification_status, UserProfile.VerificationStatus.PENDING)
 
     def test_verification_list_shows_only_pending_responder_signups(self):
         user_model = get_user_model()

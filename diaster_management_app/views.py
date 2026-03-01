@@ -213,6 +213,7 @@ def _responder_status_steps(incident):
         Incident.Status.DISPATCHED: {Incident.Status.ON_SCENE},
         Incident.Status.ON_SCENE: {Incident.Status.STABILIZED, Incident.Status.ESCALATED},
         Incident.Status.STABILIZED: {Incident.Status.ESCALATED},
+        Incident.Status.ESCALATED: {Incident.Status.STABILIZED},
     }
     allowed_next = transition_map.get(incident.status, set())
     return steps, allowed_next
@@ -585,10 +586,10 @@ def _dispatch_escalation_support(incident, *, radius_km=30.0):
             defaults={"distance_km": distance, "status": IncidentAssignment.AssignmentStatus.NOTIFIED},
         )
         assignment_opened = was_created
-        if not was_created and assignment.status in {
-            IncidentAssignment.AssignmentStatus.CANCELLED,
-            IncidentAssignment.AssignmentStatus.DECLINED,
-        }:
+        if not was_created and assignment.status == IncidentAssignment.AssignmentStatus.DECLINED:
+            # Declined assignments are locked for that responder and should not be re-opened.
+            continue
+        if not was_created and assignment.status == IncidentAssignment.AssignmentStatus.CANCELLED:
             assignment.status = IncidentAssignment.AssignmentStatus.NOTIFIED
             assignment.accepted_at = None
             assignment.declined_at = None
@@ -1417,7 +1418,11 @@ def register_with_role_view(request, role):
     preset_role = role if role in role_choices else None
 
     if request.method == "POST":
-        form = UserRegistrationForm(request.POST, request.FILES or None)
+        post_data = request.POST.copy()
+        if preset_role:
+            # Role-specific registration routes should not be overridable from request payload.
+            post_data["role"] = preset_role
+        form = UserRegistrationForm(post_data, request.FILES or None)
         if form.is_valid():
             selected_role = form.cleaned_data["role"]
             requires_admin_approval = selected_role == UserProfile.Role.RESPONDER
@@ -2000,6 +2005,7 @@ def incident_detail_view(request, incident_id):
         and incident.status not in {Incident.Status.CLOSED, Incident.Status.REJECTED}
     )
     can_update = bool(accepted_assignment and not status_update_requires_admin_enquiry and open_status_enquiry is None)
+    show_responder_status_update = incident.status != Incident.Status.STABILIZED
     responder_ready = True
     responder_ready_reason = ""
     commitment_block_reason = ""
@@ -2018,7 +2024,7 @@ def incident_detail_view(request, incident_id):
             )
     can_accept_assignment = bool(
         my_assignment
-        and my_assignment.status in {IncidentAssignment.AssignmentStatus.NOTIFIED, IncidentAssignment.AssignmentStatus.DECLINED}
+        and my_assignment.status == IncidentAssignment.AssignmentStatus.NOTIFIED
         and responder_ready
         and not commitment_block_reason
         and incident.status not in {Incident.Status.REJECTED, Incident.Status.CLOSED}
@@ -2048,7 +2054,12 @@ def incident_detail_view(request, incident_id):
     fake_report_form = None
     if request.user.profile.role == UserProfile.Role.RESPONDER:
         my_fake_report = incident.fake_reports.filter(responder=request.user).first()
-        can_submit_fake_report = bool(on_site_ready and accepted_assignment and my_fake_report is None and incident.status != Incident.Status.CLOSED)
+        can_submit_fake_report = bool(
+            incident.status == Incident.Status.ON_SCENE
+            and accepted_assignment
+            and my_fake_report is None
+            and incident.status != Incident.Status.CLOSED
+        )
         if can_submit_fake_report:
             fake_report_form = IncidentFakeReportForm()
 
@@ -2090,7 +2101,6 @@ def incident_detail_view(request, incident_id):
     status_enquiry_finalize_form = IncidentStatusEnquiryFinalizeForm()
     status_enquiry_overdue_action_form = IncidentStatusEnquiryOverdueActionForm()
     closure_ready, closure_requirements, closure_missing_requirements = _closure_requirements(incident, final_review)
-    can_close = request.user.is_superuser and incident.status != Incident.Status.CLOSED and closure_ready
 
     workflow_steps = []
     for step in status_steps:
@@ -2117,6 +2127,7 @@ def incident_detail_view(request, incident_id):
                 "is_completed": is_completed,
             }
         )
+    available_workflow_steps = [step for step in workflow_steps if step["is_available"]]
 
     navigate_url = f"https://www.google.com/maps/dir/?api=1&destination={incident.latitude},{incident.longitude}"
     if request.user.profile.role == UserProfile.Role.RESPONDER:
@@ -2136,6 +2147,7 @@ def incident_detail_view(request, incident_id):
             "updates": incident.updates.select_related("actor").order_by("-created_at"),
             "media_items": incident.media.all(),
             "can_update": can_update,
+            "show_responder_status_update": show_responder_status_update,
             "update_form": update_form,
             "assignments": incident.assignments.select_related("responder").order_by("distance_km"),
             "my_assignment": my_assignment,
@@ -2149,7 +2161,6 @@ def incident_detail_view(request, incident_id):
             "can_submit_final_review": can_submit_final_review,
             "final_review_form": final_review_form,
             "final_review_ready_reason": final_review_ready_reason,
-            "can_close": can_close,
             "closure_ready": closure_ready,
             "closure_requirements": closure_requirements,
             "closure_missing_requirements": closure_missing_requirements,
@@ -2161,6 +2172,7 @@ def incident_detail_view(request, incident_id):
             "risk_predictions": incident.risk_predictions.all(),
             "status_steps": status_steps,
             "workflow_steps": workflow_steps,
+            "available_workflow_steps": available_workflow_steps,
             "allowed_next_statuses": list(allowed_next_statuses),
             "on_site_ready": on_site_ready,
             "is_stale_for_enquiry": is_stale_for_enquiry,
@@ -2932,6 +2944,9 @@ def assignment_accept_view(request, incident_id):
         if assignment.status == IncidentAssignment.AssignmentStatus.CANCELLED:
             messages.warning(request, "This assignment is no longer active.")
             return redirect("disaster_management:incident_detail", incident_id=incident_id)
+        if assignment.status == IncidentAssignment.AssignmentStatus.DECLINED:
+            messages.warning(request, "You already declined this assignment and cannot accept it again.")
+            return redirect("disaster_management:incident_detail", incident_id=incident_id)
         if assignment.status == IncidentAssignment.AssignmentStatus.ACCEPTED:
             messages.info(request, "You already accepted this assignment.")
             return redirect("disaster_management:incident_detail", incident_id=incident_id)
@@ -2991,6 +3006,9 @@ def assignment_decline_view(request, incident_id):
         incident = assignment.incident
         if incident.status in {Incident.Status.REJECTED, Incident.Status.CLOSED}:
             messages.warning(request, "This incident is no longer open for responder actions.")
+            return redirect("disaster_management:incident_detail", incident_id=incident_id)
+        if assignment.status == IncidentAssignment.AssignmentStatus.DECLINED:
+            messages.warning(request, "You already declined this assignment. Further action is disabled.")
             return redirect("disaster_management:incident_detail", incident_id=incident_id)
 
         status_changed = assignment.status != IncidentAssignment.AssignmentStatus.DECLINED
@@ -3082,10 +3100,6 @@ def incident_final_review_submit_view(request, incident_id):
     if not form.is_valid():
         messages.error(request, _form_error_message(form, "Please update final review details and try again."))
         return redirect("disaster_management:incident_detail", incident_id=incident.id)
-    recommend_close = bool(form.cleaned_data.get("recommend_close"))
-    if recommend_close and incident.status != Incident.Status.STABILIZED:
-        messages.error(request, "Closure recommendation is allowed only after status is Stabilized.")
-        return redirect("disaster_management:incident_detail", incident_id=incident.id)
 
     attachments = request.FILES.getlist("attachments")
     if len(attachments) > 8:
@@ -3099,6 +3113,9 @@ def incident_final_review_submit_view(request, incident_id):
         return redirect("disaster_management:incident_detail", incident_id=incident.id)
 
     review = form.save(commit=False)
+    if incident.status != Incident.Status.STABILIZED:
+        # Closure recommendation is meaningful only once situation is stabilized.
+        review.recommend_close = False
     review.incident = incident
     review.responder = request.user
     review.save()
@@ -3137,12 +3154,8 @@ def incident_fake_report_submit_view(request, incident_id):
     if not _responder_allowed_for_incident(request.user, incident):
         messages.error(request, "Only accepted responder can report this incident as fake.")
         return redirect("disaster_management:incident_detail", incident_id=incident.id)
-    on_site_ready = bool(
-        incident.first_response_at
-        or incident.status in {Incident.Status.ON_SCENE, Incident.Status.STABILIZED, Incident.Status.ESCALATED, Incident.Status.CLOSED}
-    )
-    if not on_site_ready:
-        messages.warning(request, "Mark yourself on scene first, then submit fake incident review.")
+    if incident.status != Incident.Status.ON_SCENE:
+        messages.warning(request, "Fake incident review is allowed only when incident status is On Scene.")
         return redirect("disaster_management:incident_detail", incident_id=incident.id)
     if incident.status == Incident.Status.CLOSED:
         messages.warning(request, "Closed incidents cannot be reported as fake.")
@@ -3222,31 +3235,62 @@ def incident_close_view(request, incident_id):
     if incident.status == Incident.Status.CLOSED:
         messages.info(request, "Incident is already closed.")
         return redirect("disaster_management:incident_detail", incident_id=incident.id)
-    if _open_status_enquiry(incident):
-        messages.warning(request, "Finalize pending status enquiry before closing this incident.")
-        return redirect("disaster_management:incident_detail", incident_id=incident.id)
-
     final_review = getattr(incident, "final_review", None)
     closure_ready, _, closure_missing_requirements = _closure_requirements(incident, final_review)
-    if not closure_ready:
-        messages.warning(
-            request,
-            "Incident cannot be closed yet. Pending: " + ", ".join(closure_missing_requirements) + ".",
-        )
-        return redirect("disaster_management:incident_detail", incident_id=incident.id)
+    force_close = not closure_ready or _open_status_enquiry(incident) is not None
 
     points_given = 0
+    assignments_released = 0
+    enquiries_finalized = 0
+    closed_at = timezone.now()
+
     with transaction.atomic():
+        assignments_released = incident.assignments.filter(
+            status__in={
+                IncidentAssignment.AssignmentStatus.NOTIFIED,
+                IncidentAssignment.AssignmentStatus.ACCEPTED,
+            }
+        ).update(
+            status=IncidentAssignment.AssignmentStatus.CANCELLED,
+            accepted_at=None,
+            declined_at=None,
+            updated_at=closed_at,
+        )
+
+        enquiries_finalized = incident.status_enquiries.filter(
+            status__in={
+                IncidentStatusEnquiry.WorkflowStatus.REQUESTED,
+                IncidentStatusEnquiry.WorkflowStatus.RESPONDED,
+            }
+        ).update(
+            status=IncidentStatusEnquiry.WorkflowStatus.FINALIZED,
+            finalized_by=request.user,
+            finalized_at=closed_at,
+            final_admin_note="Auto-finalized because admin closed this incident.",
+            updated_at=closed_at,
+        )
+
         incident.status = Incident.Status.CLOSED
-        incident.closed_at = timezone.now()
+        incident.closed_at = closed_at
         incident.save(update_fields=["status", "closed_at", "updated_at"])
+
+        close_note = "Incident closed by admin after final review."
+        if force_close:
+            close_note = "Incident force-closed by admin."
+            if closure_missing_requirements:
+                close_note += " Pending at closure: " + ", ".join(closure_missing_requirements) + "."
+        if enquiries_finalized:
+            close_note += f" Finalized {enquiries_finalized} status enquiry record(s)."
+        if assignments_released:
+            close_note += f" Released {assignments_released} active assignment(s)."
         IncidentUpdate.objects.create(
             incident=incident,
             actor=request.user,
             status=incident.status,
-            note="Incident closed by admin after final review.",
+            note=close_note,
         )
-        if not final_review.points_awarded:
+
+        if closure_ready and final_review and not final_review.points_awarded:
             points_given = _response_points_for_incident(incident)
             responder_profile, _ = ResponderProfile.objects.get_or_create(
                 user=final_review.responder,
@@ -3276,14 +3320,26 @@ def incident_close_view(request, incident_id):
             user=incident.reporter,
             target_type=NotificationLog.TargetType.REPORTER,
             subject=f"Report #{incident.id} closed",
-            message="Your report has been closed after final review.",
+            message=(
+                "Your report has been force-closed by admin."
+                if force_close
+                else "Your report has been closed after final review."
+            ),
         )
     _notify_admins(
         incident=incident,
         subject=f"Incident #{incident.id} closed",
-        message=f"{request.user.username} closed incident #{incident.id} after final review.",
+        message=(
+            f"{request.user.username} force-closed incident #{incident.id}."
+            if force_close
+            else f"{request.user.username} closed incident #{incident.id} after final review."
+        ),
     )
-    if points_given:
+    if force_close and points_given:
+        messages.success(request, f"Incident force-closed. {points_given} RRS points credited to responder.")
+    elif force_close:
+        messages.success(request, "Incident force-closed successfully.")
+    elif points_given:
         messages.success(request, f"Incident closed. {points_given} RRS points credited to responder.")
     else:
         messages.success(request, "Incident closed successfully.")

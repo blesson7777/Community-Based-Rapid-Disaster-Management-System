@@ -1,134 +1,96 @@
-# RDMS (Disaster Response Management System)
+# CRDR (Django Disaster Response Platform)
 
-A Django web application for reporting incidents, coordinating responders, and managing end-to-end disaster response workflows.
+CRDR is a Django-based incident response system with role-based workflows for:
+- Reporter users (report incidents)
+- Responder users (accept tasks, update field status, submit final review)
+- Admin users (verify, dispatch, moderate, and close incidents)
 
-## What it includes
+## Features
+- Authentication with role-aware registration and approval flow
+- Incident reporting (normal and emergency)
+- Responder assignment and live status workflow
+- Escalation flow with nearby responder notifications
+- Final review and admin closure workflow
+- Fake incident review/moderation flow
+- Password reset with OTP
 
-- Role-based flows for `Reporter`, `Responder`, and `Admin`
-- Reporter and responder registration with approval/verification workflow
-- Incident reporting (normal and emergency modes) with geolocation and attachments
-- Incident lifecycle tracking (`pending` to `closed`) with activity history
-- Auto-assignment/redispatch of nearby responders
-- In-app notification feed for admins/responders/reporters
-- Fake report review and enforcement actions (warning/block)
-- Responder ranking based on response points
-- Password reset via email OTP flow
-- Basic AI triage and consequence/risk forecast stubs
-
-## Tech stack
-
-- Python `3.14` (project currently runs on this in local environment)
-- Django `6.0.2`
-- SQLite (default database: `db.sqlite3`)
-
-## Project layout
-
-- `rdms/` - project settings and root URL config
-- `diaster_management_app/` - core app models, views, forms, services, tests
-- `templates/` - Django templates
+## Project Structure
+- `manage.py` - Django entry point
+- `rdms/` - project settings and URLs
+- `diaster_management_app/` - main app (models, views, forms, tests)
+- `templates/` - HTML templates
 - `static/` - static assets
-- `media/` - uploaded files (ignored by git)
+- `media/` - uploaded files (ignored in git)
 
-Note: the app directory is intentionally named `diaster_management_app` (spelling in code is `diaster`).
+## Local Setup
 
-## Local setup
-
-1. Create and activate a virtual environment.
-2. Install dependencies:
-
-```bash
-pip install "Django==6.0.2"
+### 1. Create and activate virtual environment
+Windows (PowerShell):
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 ```
 
-3. Create environment file:
+Linux/macOS:
+```bash
+python -m venv .venv
+source .venv/bin/activate
+```
 
+### 2. Install dependencies
+```bash
+pip install -r requirements.txt
+```
+
+### 3. Configure environment
 ```bash
 cp .env.example .env
 ```
 
-4. Update `.env` values.
+For local development without SMTP credentials, set:
+- `DJANGO_EMAIL_BACKEND=django.core.mail.backends.console.EmailBackend`
 
-Important for local development:
+This avoids startup errors when `DJANGO_DEBUG=True`.
 
-- If you do not have SMTP credentials, set:
-  - `DJANGO_EMAIL_BACKEND=django.core.mail.backends.console.EmailBackend`
-- If `DJANGO_EMAIL_BACKEND` is left as SMTP in debug mode, this project expects valid `DJANGO_EMAIL_HOST_USER` and `DJANGO_EMAIL_HOST_PASSWORD`.
-
-5. Run migrations:
-
+### 4. Apply migrations
 ```bash
 python manage.py migrate
 ```
 
-6. Create an admin user:
-
+### 5. (Optional) Create admin user
 ```bash
 python manage.py createsuperuser
 ```
 
-7. Start the server:
-
+### 6. Run server
 ```bash
 python manage.py runserver
 ```
 
-App entry points:
-
-- `http://127.0.0.1:8000/login/`
-- `http://127.0.0.1:8000/register/`
-- `http://127.0.0.1:8000/dashboard/` (after login)
-- `http://127.0.0.1:8000/health/`
-
-## Configuration
-
-Environment variables are loaded from `.env` by `rdms/settings.py`.
-
-Key variables (see `.env.example`):
-
-- `DJANGO_DEBUG`
-- `DJANGO_SECRET_KEY`
-- `DJANGO_ALLOWED_HOSTS`
-- `DJANGO_CSRF_TRUSTED_ORIGINS`
-- Email/OTP settings:
-  - `DJANGO_EMAIL_BACKEND`
-  - `DJANGO_EMAIL_HOST`
-  - `DJANGO_EMAIL_PORT`
-  - `DJANGO_EMAIL_USE_TLS`
-  - `DJANGO_EMAIL_HOST_USER`
-  - `DJANGO_EMAIL_HOST_PASSWORD`
-  - `DJANGO_DEFAULT_FROM_EMAIL`
-  - `DJANGO_PASSWORD_RESET_OTP_*`
-- Security settings for production:
-  - `DJANGO_SECURE_SSL_REDIRECT`
-  - `DJANGO_SESSION_COOKIE_SECURE`
-  - `DJANGO_CSRF_COOKIE_SECURE`
-  - `DJANGO_SECURE_HSTS_*`
-
-## API endpoints (current)
-
-- `POST /api/incidents/report/`
-- `POST /api/responders/availability/`
-
-## Tests and checks
-
-Run Django system checks:
-
-```bash
-python manage.py check
-```
-
-Run test suite:
-
+## Run Tests
 ```bash
 python manage.py test
 ```
 
-Current local status: `50` tests passing.
+## Git Upload Checklist
+- Keep secrets out of git (`.env` is ignored).
+- Keep runtime/local files out of git (`db.sqlite3`, `media/`, caches are ignored).
+- Review `.gitignore` before first commit.
 
-## Useful script
+Optional cleanup before first push:
 
-Generate a Word document of database table structure:
-
-```bash
-python generate_table_structure_word.py
+Windows (PowerShell):
+```powershell
+Get-ChildItem -Recurse -Directory -Filter __pycache__
+Get-ChildItem -Recurse -File -Include *.pyc
 ```
+
+Linux/macOS:
+```bash
+find . -type d -name "__pycache__"
+find . -type f -name "*.pyc"
+```
+
+## Notes
+- Main app folder is named `diaster_management_app` (spelling kept as-is in current codebase).
+- Default DB is SQLite (`db.sqlite3`).

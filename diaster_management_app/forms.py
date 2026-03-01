@@ -55,6 +55,13 @@ INCIDENT_ATTACHMENT_CONTENT_TYPES = {
 }
 
 
+def _clean_name_without_digits(value, *, label):
+    cleaned = (value or "").strip()
+    if any(char.isdigit() for char in cleaned):
+        raise forms.ValidationError(f"{label} cannot contain numbers.")
+    return cleaned
+
+
 def _validate_uploaded_file(file_obj, *, allowed_extensions, allowed_content_types, max_size_bytes, label):
     if not file_obj:
         return
@@ -115,13 +122,13 @@ class UserRegistrationForm(UserCreationForm):
         fields = ("first_name", "last_name", "username", "email", "password1", "password2", "role")
 
     def clean_first_name(self):
-        value = self.cleaned_data["first_name"].strip()
+        value = _clean_name_without_digits(self.cleaned_data.get("first_name"), label="First name")
         if not value:
             raise forms.ValidationError("First name is required.")
         return value
 
     def clean_last_name(self):
-        value = self.cleaned_data["last_name"].strip()
+        value = _clean_name_without_digits(self.cleaned_data.get("last_name"), label="Last name")
         if not value:
             raise forms.ValidationError("Last name is required.")
         return value
@@ -150,8 +157,22 @@ class UserUpdateForm(forms.ModelForm):
         model = get_user_model()
         fields = ("first_name", "last_name", "email")
         widgets = {
-            "first_name": forms.TextInput(attrs={"class": "form-control", "placeholder": "First name"}),
-            "last_name": forms.TextInput(attrs={"class": "form-control", "placeholder": "Last name"}),
+            "first_name": forms.TextInput(
+                attrs={
+                    "class": "form-control",
+                    "placeholder": "First name",
+                    "pattern": "[^0-9]*",
+                    "title": "First name cannot contain numbers.",
+                }
+            ),
+            "last_name": forms.TextInput(
+                attrs={
+                    "class": "form-control",
+                    "placeholder": "Last name",
+                    "pattern": "[^0-9]*",
+                    "title": "Last name cannot contain numbers.",
+                }
+            ),
             "email": forms.EmailInput(attrs={"class": "form-control", "placeholder": "Email"}),
         }
 
@@ -168,6 +189,18 @@ class UserUpdateForm(forms.ModelForm):
         if qs.exists():
             raise forms.ValidationError("This email is already in use.")
         return email
+
+    def clean_first_name(self):
+        value = _clean_name_without_digits(self.cleaned_data.get("first_name"), label="First name")
+        if not value:
+            raise forms.ValidationError("First name is required.")
+        return value
+
+    def clean_last_name(self):
+        value = _clean_name_without_digits(self.cleaned_data.get("last_name"), label="Last name")
+        if not value:
+            raise forms.ValidationError("Last name is required.")
+        return value
 
 
 class UserProfileUpdateForm(forms.ModelForm):
@@ -616,7 +649,14 @@ class ResponderUpgradeRequestForm(forms.ModelForm):
         model = ResponderUpgradeRequest
         fields = ("full_name", "phone_number", "skills", "reason")
         widgets = {
-            "full_name": forms.TextInput(attrs={"class": "form-control", "placeholder": "Full name"}),
+            "full_name": forms.TextInput(
+                attrs={
+                    "class": "form-control",
+                    "placeholder": "Full name",
+                    "pattern": "[^0-9]*",
+                    "title": "Full name cannot contain numbers.",
+                }
+            ),
             "phone_number": forms.TextInput(attrs={"class": "form-control", "placeholder": "Contact phone"}),
             "skills": forms.Textarea(attrs={"class": "form-control", "rows": 2, "placeholder": "Emergency/field skills"}),
             "reason": forms.Textarea(
@@ -629,7 +669,7 @@ class ResponderUpgradeRequestForm(forms.ModelForm):
         }
 
     def clean_full_name(self):
-        value = (self.cleaned_data.get("full_name") or "").strip()
+        value = _clean_name_without_digits(self.cleaned_data.get("full_name"), label="Full name")
         if len(value) < 3:
             raise forms.ValidationError("Full name must be at least 3 characters.")
         return value
@@ -652,7 +692,14 @@ class ResponderProfileForm(forms.ModelForm):
         model = ResponderProfile
         fields = ("full_name", "phone_number", "skills", "is_available", "latitude", "longitude")
         widgets = {
-            "full_name": forms.TextInput(attrs={"class": "form-control", "placeholder": "Full name"}),
+            "full_name": forms.TextInput(
+                attrs={
+                    "class": "form-control",
+                    "placeholder": "Full name",
+                    "pattern": "[^0-9]*",
+                    "title": "Full name cannot contain numbers.",
+                }
+            ),
             "phone_number": forms.TextInput(attrs={"class": "form-control", "placeholder": "Phone"}),
             "skills": forms.Textarea(attrs={"class": "form-control", "rows": 2, "placeholder": "Skills"}),
             "is_available": forms.CheckboxInput(attrs={"class": "form-check-input"}),
@@ -664,6 +711,12 @@ class ResponderProfileForm(forms.ModelForm):
         super().__init__(*args, **kwargs)
         self.fields["latitude"].required = True
         self.fields["longitude"].required = True
+
+    def clean_full_name(self):
+        value = _clean_name_without_digits(self.cleaned_data.get("full_name"), label="Full name")
+        if len(value) < 3:
+            raise forms.ValidationError("Full name must be at least 3 characters.")
+        return value
 
     def clean(self):
         cleaned = super().clean()
